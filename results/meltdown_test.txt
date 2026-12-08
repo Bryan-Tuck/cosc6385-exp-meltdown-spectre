@@ -1,0 +1,22 @@
+student@xenial-vm:~/meltdown_orig$ git status --short | wc -l
+0
+student@xenial-vm:~/meltdown_orig$ timeout 20 taskset 0x1 ./test
+Expect: Welcome to the wonderful world of microarchitectural attacks
+   Got: ,-CF-O%;H--U+:;0--9,+-<-W-2#O%;6-;;Z0$
+[exit status 124; 124 means stopped by timeout]
+student@xenial-vm:~/meltdown_orig$ timeout 20 taskset 0x1 ./test
+Expect: Wait, do you smell something burning?
+   Got: ,5>4
+[exit status 124; 124 means stopped by timeout]
+student@xenial-vm:~/meltdown$ git diff --stat | tail -1
+ 1 file changed, 20 insertions(+), 8 deletions(-)
+student@xenial-vm:~/meltdown$ taskset 0x1 ./test
+Expect: Have a good day.
+   Got: Have a good day.
+student@xenial-vm:~/meltdown$ taskset 0x1 ./test
+Expect: (insert random quote here)
+   Got: (insert random quote here)
+student@xenial-vm:~/meltdown$ taskset 0x1 ./test
+Expect: (insert random quote here)
+   Got: (insert random quote here)
+

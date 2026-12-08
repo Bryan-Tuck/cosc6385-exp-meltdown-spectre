@@ -1,0 +1,18 @@
+student@xenial-vm:~/meltdown$ uname -r
+4.4.0-210-generic
+student@xenial-vm:~/meltdown$ cat /proc/cmdline
+BOOT_IMAGE=/boot/vmlinuz-4.4.0-210-generic root=UUID=a3f91fc3-3067-43d1-b704-7b1ab3a66579 ro console=tty1 console=ttyS0
+student@xenial-vm:~/meltdown$ cat /sys/devices/system/cpu/vulnerabilities/meltdown
+Not affected
+student@xenial-vm:~/meltdown$ dmesg | grep -i "page tables isolation"
+[    0.000000] Kernel/User page tables isolation: disabled
+student@xenial-vm:~/meltdown$ grep -c " pti" /proc/cpuinfo
+0
+student@xenial-vm:~/meltdown$ taskset 0x1 ./test
+Expect: Would you like fries with that?
+   Got: Would you like fries with that?
+student@xenial-vm:~/meltdown$ sudo timeout 60 taskset 0x1 ./reliability 0xffff880000000000
+[+] Setting physical offset to 0xffff880000000000
+[/] Success rate: 0.00% (read 39 values)    
+[exit status 124; 124 means stopped by timeout]
+

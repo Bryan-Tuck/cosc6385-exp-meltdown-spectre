@@ -1,0 +1,485 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{caption}
+\usepackage{float}
+\usepackage{graphicx}
+\usepackage[numbers]{natbib}
+\usepackage[hyphens]{url}
+\usepackage[hidelinks]{hyperref}
+\definecolor{linkblue}{RGB}{0,64,160}
+\newcommand{\reflink}[2]{\hyperref[#1]{\textcolor{linkblue}{#2}}}
+\newcommand{\figref}[1]{\reflink{#1}{Figure~\ref*{#1}}}
+\newcommand{\tabref}[1]{\reflink{#1}{Table~\ref*{#1}}}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  columns=fullflexible,
+  keepspaces=true,
+  frame=single,
+  breaklines=true,
+  showstringspaces=false,
+}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{Experiment: Meltdown and Spectre on an Unpatched Linux Virtual Machine\\
+  \large COSC 6385 Computer Architecture, Fall 2026}
+\author{Bryan E. Tuck\\University of Houston}
+\date{December 2026}
+
+\begin{document}
+\sloppy
+\maketitle
+
+\section{Introduction}
+
+An out-of-order processor runs instructions before it knows they should run. When a guess
+is wrong, the processor discards the register and memory results, but it does not undo the
+changes those instructions made to the cache. Meltdown \cite{meltdown} and Spectre
+\cite{spectre} both use that leftover cache state to read data the program is not allowed
+to read.
+
+The handout asks me to run a demonstration of each attack on a Linux system
+with an older kernel. I ran both in a virtual machine with Ubuntu 16.04 and a kernel from
+December 2017, one month before the first patches. My processor is an AMD Ryzen 9 9950X3D.
+The Spectre demonstration read all 100 bytes it targets, which include both secret
+strings, after a small change to the order of its measurement loop. The Meltdown
+demonstration read no kernel bytes in any of the three configurations I tried (an unpatched
+kernel, and a patched kernel with two boot settings), with a working measurement channel.
+This agrees with AMD's statement that its processors
+do not have the hardware flaw that Meltdown needs \cite{lendacky}.
+
+\section{How the attacks work}
+
+\subsection{The shared part: a cache covert channel}
+
+Both attacks send the secret through the cache with Flush+Reload. The attacker owns a
+probe array with 256 slots, one per possible byte value, spaced so that each slot is on its
+own cache line. The attack has three steps. They follow the attack schema in the lecture, which
+has a channel, a transmitter and a receiver \cite{lecsec}.
+
+\begin{enumerate}
+  \item Flush. The attacker runs \code{clflush} on all 256 slots, so none is in the cache.
+  \item Transmit. Code that the processor later discards reads the secret byte $s$ and then
+        reads slot $s$ of the probe array. That read brings slot $s$ into the cache.
+  \item Reload. The attacker times a read of each slot with \code{rdtscp}. Slot $s$ returns
+        fast because it is cached, and the other 255 are slow. The index of the fast slot
+        is the secret byte.
+\end{enumerate}
+
+The two attacks differ in how they get the processor to run the transmit step on data the
+program cannot read.
+
+\subsection{Spectre variant 1: bounds check bypass}
+
+Spectre variant 1 abuses the branch predictor \cite{spectre}. The victim code in the
+demonstration \cite{spectredemo} has the same bounds check as the example in the lecture
+\cite{lecsec}:
+
+\begin{lstlisting}[language=C]
+void victim_function(size_t x) {
+  if (x < array1_size) {
+    temp &= array2[array1[x] * 512];
+  }
+}
+\end{lstlisting}
+
+The attack runs in four steps.
+
+\begin{enumerate}
+  \item Train. The attacker calls the function five times with a valid \code{x}, so the
+        branch predictor learns that the bounds check passes.
+  \item Delay the check. The attacker flushes \code{array1\_size} from the cache. The next
+        bounds check must wait for a memory read before it can resolve.
+  \item Attack. The attacker calls the function with an out-of-bounds \code{x} chosen so
+        that \code{array1[x]} is a secret byte outside the array. The predictor guesses that the
+        check passes. While \code{array1\_size} is still on its way from memory, the processor
+        speculatively reads the secret byte and then reads \code{array2[secret * 512]}.
+  \item Recover. The check resolves, the processor discards the speculative work, and the
+        function returns as if nothing happened. One line of \code{array2} is now cached, and
+        the reload step finds which one.
+\end{enumerate}
+
+No fault occurs at any point. The secret is in the same address space as the victim code,
+and the processor reads it with the victim's own permissions. This is why Spectre works
+across vendors: it needs only a branch predictor, speculative loads and a cache.
+
+\subsection{Meltdown: reading kernel memory from user mode}
+
+Meltdown reads kernel memory from an unprivileged program \cite{meltdown}. It does not
+have to train a branch predictor, because the faulting instruction itself starts the
+transient execution. Before the patches, Linux
+mapped the whole kernel, including a direct map of all physical memory, into the page
+tables of every process. The pages were marked supervisor-only, so a user-mode read of a
+kernel address raises a fault. The attack is three instructions, taken here from the
+library that the demonstration uses \cite{meltdowndemo}:
+
+\begin{lstlisting}
+movzx (%rcx), %rax          ; read one byte from kernel address rcx (will fault)
+shl   $12, %rax             ; multiply by 4096
+movq  (%rbx,%rax,1), %rbx   ; read probe_array[byte * 4096]
+\end{lstlisting}
+
+On a vulnerable processor the first load returns the kernel byte to the instructions
+behind it before the permission check takes effect. The fault is raised only when the load
+reaches the head of the reorder buffer and tries to commit. In the time between, the second
+load has already run with the real kernel byte and cached one line of the probe array.
+The attacker catches the fault with a signal handler (or suppresses it with a TSX
+transaction) and runs the reload step. Repeating this for each address dumps kernel memory,
+and because of the direct map that includes the memory of every other process.
+
+The flaw is a race inside one instruction: the data of a faulting load is forwarded before
+the privilege check stops it. A processor that does not forward the data of a faulting
+load is not affected.
+
+\section{Experiment setup}
+
+\tabref{tab:env} lists the setup. I used a virtual machine, as the handout suggests.
+My Windows host already runs WSL2, which exposes KVM to its Linux guest, so I ran QEMU
+with KVM inside WSL2 and booted the Ubuntu guest there. With \code{-cpu host} the guest
+runs directly on the physical processor, so speculation and cache timing in the guest are
+those of the real hardware. I first ran the experiment on 20 November 2026 and repeated it
+on 7 December on a fresh copy of the same image to take the screenshots in this report.
+The figures and numbers below are from the 7 December run, except
+\figref{fig:env}, which I retook on 8 December on another fresh copy of the image.
+
+\begin{table}[H]
+\centering
+\caption{Experiment setup. Guest values are from \code{results/env.txt}.}
+\label{tab:env}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Item & Value \\
+\midrule
+Processor & AMD Ryzen 9 9950X3D (family 26, model 68) \\
+Host & Windows 11 Pro, WSL2 kernel 6.6.87.2 \\
+Hypervisor & QEMU 6.2.0 with KVM, \code{-cpu host}, 4 virtual CPUs, 4 GB \\
+Guest image & Ubuntu 16.04.3 cloud image, release 20171208 \\
+Guest kernel & 4.4.0-103-generic, built 4 December 2017 \\
+Guest compiler & gcc 5.4.0 \\
+Meltdown code & IAIK/meltdown, commit \code{094b4be} \\
+Spectre code & flxwu/spectre-attack-demo, commit \code{d55ec25} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+I chose the image by date. Ubuntu shipped kernel page-table isolation for 16.04 in January
+2018, so the 8 December 2017 image has a kernel with no Meltdown or Spectre patches. I did
+not run a package upgrade, so the kernel stayed at 4.4.0-103. Three checks in the guest
+confirm that it is unpatched: the directory
+\path{/sys/devices/system/cpu/vulnerabilities} does not exist, the boot log has no line
+about page table isolation or Spectre, and the kernel command line has no mitigation
+options because this kernel has none to turn off (\figref{fig:env}).
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.7\linewidth]{../results/screenshots/shot1.png}
+\caption{The guest: kernel, processor, the three checks that it is unpatched, the compiler and the two demonstration commits.}
+\label{fig:env}
+\end{figure}
+
+\section{Experience and problems}
+
+\subsection{Problem 1: Meltdown cannot work on this processor}
+
+Before building anything I checked the processor. A current kernel on the same machine
+reports \code{Not affected} for Meltdown. AMD stated in December 2017 that its processors do
+not let a memory reference, speculative ones included, reach higher-privileged data when
+the access would cause a page fault \cite{lendacky}, and the Meltdown authors report that
+they could not leak kernel memory on the AMD processors they tried \cite{meltdown}. An old
+kernel removes the software fix, but the hardware flaw also has to be there. I had no
+vulnerable Intel machine, so I ran the Meltdown demonstration anyway to observe the failure
+and to check that it fails for this reason and not for another.
+
+\subsection{Problem 2: the Spectre demonstration returned noise}
+
+The unmodified \code{spectre.c} reported \code{Unclear} for all 100 bytes. Every byte had a
+best score between 680 and 818 out of 999, with the runner-up close behind
+(\figref{fig:spec-orig}). A score counts the tries in which a slot of the probe array
+looked cached, so the two leading slots looked cached in roughly 70 to 80\% of the tries,
+whichever byte was being read. The signal was buried.
+
+My first guess was the timing threshold. The code treats a read of 80 cycles or less as a
+cache hit. I wrote a short test that times a cached read and a flushed read 100,000 times
+each in the guest. The cached read took 56 cycles on average and the flushed read 372. The
+threshold of 80 lies between the two averages, so I ruled it out.
+
+The problem turned out to be the order of the reload step. The code probes the 256 slots in the order
+$(167i + 13) \bmod 256$. This loop is the one in the proof of concept of the Spectre
+paper, whose comment says the order is mixed up to prevent stride prediction
+\cite{spectre}. But consecutive probes are always one of two fixed distances apart: $167 \times 512$
+bytes forward, or the same step wrapped around the end of the array, $89 \times 512$ bytes
+back.
+
+To see whether this order produces false hits by itself, I wrote a second short test
+(\path{results/probe_order_check.c}). It flushes the 256 slots and then times one read of
+each slot in a given order. Nothing reads a slot between the flush and its timed read, so
+every read at or under the threshold is a false hit. In the order of the formula, 112 to
+114 of the 256 slots read as cached per pass. In a shuffled order, fewer than 0.1 did
+(means of three runs of 10,000 passes each, \path{results/probe_order_check.txt}). The
+flush, the delay loop and the threshold are the same in both cases, so in this test the
+false hits depend on the probe order. That is consistent with the comment in the Spectre
+authors' code, which gives stride prediction as the reason for mixing the order
+\cite{spectre}. I did not identify the hardware mechanism on this processor.
+
+I replaced the formula with a lookup in a table of the values 0 to 255 that is shuffled
+once at startup, so the distance between consecutive probes is irregular. The change adds
+four lines and removes two (\path{results/spectre_shuffled_probe.patch}). With it, the demonstration reports \code{Success} for every byte.
+
+\subsection{Problem 3: the Meltdown self-test failed for the same reason}
+
+The Meltdown repository starts with a program \code{test} that reads a string in its own
+memory through the cache channel. No kernel address and no fault are involved, so it
+checks only that Flush+Reload works. It printed garbage and then stalled, because it only
+moves on when it reads a printable character (\figref{fig:melt-test}).
+
+The library probes its 256 slots in increasing order, 4096 bytes apart. The Meltdown
+paper puts the slots on separate pages so that the prefetcher, which does not cross page
+boundaries, causes no false positives \cite{meltdown}. On this processor the
+probe-order test still measured 178 to 187 false hits per pass of 256 slots for this order
+and spacing, and fewer than 0.1 for a shuffled order. I applied the same kind of shuffled
+table to the three reload loops in
+\path{libkdump/libkdump.c} (\path{results/libkdump_shuffled_probe.patch}). After that,
+\code{test} read its string correctly in three of three runs.
+
+This step matters for the conclusion. With the original code, the kernel-reading demos
+failed too. \code{reliability} reported 0.38\% over 5.5 million reads, about the 1 in 256
+(0.39\%) expected from guessing (\figref{fig:melt-rel}). But a broken channel would make
+them fail on any processor. Only with the
+channel fixed does their failure say something about Meltdown itself.
+
+\subsection{Smaller problems}\label{sec:smaller}
+
+The dated cloud image has moved to an archive server, and my first download saved the
+redirect page in place of the image. The checksum comparison caught it. The image has no
+compiler, so I installed \code{build-essential} and \code{git} without upgrading other
+packages. The \code{secret} program is statically linked and buffers its output when it is
+not attached to a terminal, so I ran it under \code{script} to see the address it prints.
+
+\section{Results}
+
+\subsection{Spectre}
+
+\figref{fig:spec-orig} shows the unmodified demonstration and
+\figref{fig:spec-fixed} the version with the shuffled probe order. The full outputs are
+\path{results/spectre_original.txt} and \path{results/spectre_shuffled.txt}.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\linewidth]{../results/screenshots/shot2.png}
+\caption{Unmodified \code{spectre.c}: the first 21 of 100 bytes, and the count of \code{Success} (0) and \code{Unclear} (100) lines.}
+\label{fig:spec-orig}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.72\linewidth]{../results/screenshots/shot3.png}
+\caption{\code{spectre.c} with the shuffled probe order: the first 35 of 100 bytes, and the count of \code{Success} (100) and \code{Unclear} (0) lines.}
+\label{fig:spec-fixed}
+\end{figure}
+
+The modified run reports \code{Success} for 100 of 100 bytes. Read in order, the bytes are
+
+\begin{lstlisting}
+This is some sample sensitive data......This is some other sample sensitive data.%p.%d.Reading %d by
+\end{lstlisting}
+
+where a dot is a zero byte. These are the two secret strings in the source, followed by
+the start of the program's own format strings, which sit next to them in memory. The
+function \code{victim\_function} never reads these bytes in normal execution, because every
+attack call has an out-of-bounds \code{x} and fails the bounds check. They were read
+speculatively and recovered through the cache. Spectre variant 1 works on this processor
+with a 2017 kernel. Since the attack stays inside one process, the kernel version does
+not matter for this demonstration.
+
+\subsection{Meltdown}
+
+\figref{fig:melt-test} shows the self-test before and after the probe-order change.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\linewidth]{../results/screenshots/shot4.png}
+\caption{Meltdown \code{test}. Top: unmodified library, where the cache channel does not work and both runs stop at the 20 s timeout. Bottom: shuffled probe order, where the channel works.}
+\label{fig:melt-test}
+\end{figure}
+
+With the channel working, I ran the demonstrations that read kernel addresses. Kernel
+4.4 has no randomization of the direct physical map
+(\code{CONFIG\_RANDOMIZE\_MEMORY} is absent from its configuration), so the map starts at
+the fixed address \code{0xffff880000000000}.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\linewidth]{../results/screenshots/shot5.png}
+\caption{\code{reliability} with the unmodified library (0.38\%, chance level) and with the shuffled probe order (0.00\%), then \code{kaslr}, which is still showing a candidate when it is stopped at 180 s, with no offset reported.}
+\label{fig:melt-rel}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\linewidth]{../results/screenshots/shot6.png}
+\caption{\code{secret} and \code{physical\_reader}. The reader should print the secret string. It prints five stray characters in 60 s. The command line shows \code{sudo ./secret \&}, and \code{secret} ran under \code{script} so that it prints its address (Section~\ref{sec:smaller}).}
+\label{fig:melt-phys}
+\end{figure}
+
+\reflink{fig:melt-rel}{Figures~\ref*{fig:melt-rel}} and~\reflink{fig:melt-phys}{\ref*{fig:melt-phys}} show these runs, and \tabref{tab:melt} summarizes the Meltdown results.
+
+\begin{table}[H]
+\centering
+\caption{Meltdown demonstrations on the AMD Ryzen 9 9950X3D, kernel 4.4.0-103, with the
+shuffled probe order.}
+\label{tab:melt}
+\begin{tabular}{@{}p{0.2\linewidth}p{0.3\linewidth}p{0.42\linewidth}@{}}
+\toprule
+Program & Reads from & Result \\
+\midrule
+\code{test} & its own user memory & string recovered exactly in 3 of 3 runs \\
+\code{reliability} & kernel direct map & 0.00\% success, 29 values in 60 s \\
+\code{physical\_reader} & kernel direct map & 5 bytes in 60 s (all a stray \code{5}), none of the secret \\
+\code{kaslr} & kernel direct map & no offset found in 180 s \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The same cache channel that recovers a user-mode string recovers nothing from a kernel
+address. The library retries a read up to 10,000 times while no slot of the probe array
+reads as cached (\code{config.retries} in \path{libkdump/libkdump.c}). This is consistent
+with \code{reliability} getting through only 29 values in a minute, against 5.5 million
+with the unmodified library, where a false hit ends each read at once. In the end, Meltdown does not
+work on this processor. The demonstrations report none of the kernel bytes they target. The self-test involves no fault, so it confirms the cache channel and
+not the faulting read itself. AMD's explanation is that its processors do not allow a memory reference, speculative
+ones included, to reach higher-privileged data when the access would cause a page fault
+\cite{lendacky}, so the load behind the faulting one never receives the kernel byte. My
+result agrees with that statement and with the Meltdown authors, who could not leak kernel
+memory on AMD either \cite{meltdown}. The experiment shows the outcome and cannot show the
+mechanism inside the processor. I did not run the fifth demonstration, \code{memdump}, because it uses the
+same read as \code{physical\_reader}. I did not test an Intel processor, so I have not
+reproduced a successful Meltdown read.
+
+\subsection{A second kernel and two boot settings}
+
+The handout says the attack needs an older kernel, so I checked that the failure is not
+specific to one kernel. In the same guest I installed a later 16.04 kernel, 4.4.0-210 (the
+current \code{linux-image-generic} package). Unlike 4.4.0-103, it reports a Meltdown status
+and logs the state of page-table isolation, so it has the Meltdown patches. I booted it
+twice.
+
+With its default command line (\figref{fig:melt-k2def}) the kernel reports the
+processor as \code{Not affected} and logs that page-table isolation is disabled. This matches
+the kernel change that leaves isolation off by default on AMD processors \cite{lendacky}.
+With \code{nopti} added, the option that turns isolation off (\figref{fig:melt-k2}),
+the status is still \code{Not affected} and the log still says disabled, so on this
+processor the option changed nothing. In both boots the self-test read its string, so the
+cache channel works, and \code{reliability} reported a success rate of 0.00\% for the
+kernel address (39 values and 27 values in 60 s).
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.72\linewidth]{../results/screenshots/shot8.png}
+\caption{Kernel 4.4.0-210 with its default command line: the kernel's own Meltdown status,
+the boot-log line for page-table isolation, the \code{pti} flag count in
+\code{/proc/cpuinfo}, the self-test and \code{reliability}.}
+\label{fig:melt-k2def}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.72\linewidth]{../results/screenshots/shot7.png}
+\caption{Kernel 4.4.0-210 booted with \code{nopti}: the kernel's own Meltdown status, the
+boot-log line for page-table isolation, the count of \code{RANDOMIZE\_MEMORY} lines in the
+kernel configuration, the self-test and \code{reliability}.}
+\label{fig:melt-k2}
+\end{figure}
+
+The outcome is the same in the three configurations I tried: the unpatched 2017 kernel,
+the patched kernel with its default settings, and the patched kernel with \code{nopti}.
+The 2017 kernel has no page-table isolation (\figref{fig:env}), and the later kernel
+logs it as disabled in both boots, so the software fix is not what stops the attack here. A kernel version or a boot option changes what the kernel maps and which
+mitigations it runs. It does not change the processor, and AMD's statement places the
+cause there. I tested one processor and found no kernel or boot setting
+under which the attack works.
+
+\section{How the attacks can be fixed}
+
+\subsection{Meltdown}
+
+\textbf{Software.} The fix is KAISER, which Linux adopted under the name kernel page-table
+isolation (KPTI). With it the kernel is not mapped in user space, so in
+user mode there is no valid mapping to kernel memory or to the direct physical map. A
+transient read of a kernel address then has nothing to read. The Meltdown authors note one
+limit: x86 requires a few privileged locations to stay mapped in user space, and those can
+still be read \cite{meltdown}.
+
+\textbf{Hardware.} The Meltdown authors describe the flaw as a race between fetching the
+data and checking the permission. They list two hardware fixes: serialize the permission
+check and the fetch, which adds overhead to every memory fetch, or split user and kernel
+space by a fixed address bit, so that the privilege of an address is known without a
+lookup \cite{meltdown}. Intel reports the fixed state in a bit, \code{RDCL\_NO} in the
+\code{IA32\_ARCH\_CAPABILITIES} register, which is 1 when a processor is not susceptible to
+Meltdown \cite{intelmsr}. AMD states that its processors do not have the flaw, and Linux
+leaves KPTI off by default on AMD processors \cite{lendacky}. My results on the one I
+tested agree.
+
+\subsection{Spectre}
+
+\textbf{Software.} The Spectre authors list the software fixes \cite{spectre}. For
+variant 1, one fix is a speculation barrier, such as \code{lfence}, after the bounds check,
+so that the instructions after it do not run speculatively. A compiler can insert the
+barrier where it detects a vulnerable pattern. Another fix is index masking, which
+applies a bit mask to the array index in place of the bounds check. The access may still
+leave the array, but only by a limited distance. Browser vendors reduced the
+resolution of the JavaScript timer, and Chrome runs each site in its own process, so that
+an attack cannot read the data of other sites. For variant 2, which poisons
+indirect branch prediction, retpolines replace indirect branches with return instructions,
+and three microcode controls restrict or flush the indirect-branch predictor: IBRS, STIBP
+and IBPB.
+
+\textbf{Hardware.} For variant 1, the
+Spectre authors note that preventing speculative execution would stop the attack but would
+cause a significant degradation in performance \cite{spectre}. Research designs change what speculation may leave
+behind. InvisiSpec keeps speculative loads in a buffer invisible to the cache until they
+are safe \cite{invisispec}, and Speculative Taint Tracking keeps speculatively read data from reaching a
+covert channel until the channel is no longer a threat \cite{stt}. Both
+papers report a performance cost for the protection.
+
+\begin{thebibliography}{9}
+\bibitem{lecsec} W.~Shi, ``Security,'' COSC 6385 lecture slides, University of Houston,
+  Fall 2026. The Spectre slides carry the credit P.~Kocher, ``Spectre \& Its Root Causes,''
+  ISCA, June 4, 2018.
+\bibitem{meltdown} M.~Lipp, M.~Schwarz, D.~Gruss, T.~Prescher, W.~Haas, A.~Fogh, J.~Horn,
+  S.~Mangard, P.~Kocher, D.~Genkin, Y.~Yarom, and M.~Hamburg, ``Meltdown: Reading Kernel
+  Memory from User Space,'' in \emph{27th USENIX Security Symposium (USENIX Security 18)},
+  Baltimore, MD, Aug.\ 2018, pp.~973--990.
+\bibitem{spectre} P.~Kocher, J.~Horn, A.~Fogh, D.~Genkin, D.~Gruss, W.~Haas, M.~Hamburg,
+  M.~Lipp, S.~Mangard, T.~Prescher, M.~Schwarz, and Y.~Yarom, ``Spectre Attacks: Exploiting
+  Speculative Execution,'' in \emph{2019 IEEE Symposium on Security and Privacy (SP)}, May
+  2019, pp.~1--19, doi: \mbox{10.1109/SP.2019.00002}.
+\bibitem{meltdowndemo} IAIK, Graz University of Technology, ``Meltdown Proof-of-Concept,''
+  GitHub repository, \url{https://github.com/IAIK/meltdown} (now
+  \url{https://github.com/isec-tugraz/meltdown}, archived). Accessed 7 December 2026.
+\bibitem{spectredemo} F.~Wu, ``Spectre Attack Demo (i5-3320M and Intel Xeon v3),'' GitHub
+  repository,\newline \url{https://github.com/flxwu/spectre-attack-demo}. Accessed 7 December 2026.
+\bibitem{lendacky} T.~Lendacky, ``x86/cpu, x86/pti: Do not enable PTI on AMD processors,''
+  Linux kernel commit 694d99d40972, Dec.\ 27, 2017,
+  \url{https://github.com/torvalds/linux/commit/694d99d40972f12e59a3696effee8a376b79d7c8}.
+\bibitem{intelmsr} Intel, ``CPUID Enumeration and Architectural MSRs,'' software security
+  guidance, version 8.0,
+  \url{https://www.intel.com/content/www/us/en/developer/articles/technical/software-security-guidance/technical-documentation/cpuid-enumeration-and-architectural-msrs.html}.
+  Accessed 7 December 2026.
+\bibitem{invisispec} M.~Yan, J.~Choi, D.~Skarlatos, A.~Morrison, C.~W.~Fletcher, and
+  J.~Torrellas, ``InvisiSpec: Making Speculative Execution Invisible in the Cache
+  Hierarchy,'' in \emph{51st Annual IEEE/ACM International Symposium on Microarchitecture
+  (MICRO)}, Oct.\ 2018, pp.~428--441, doi: \mbox{10.1109/MICRO.2018.00042}.
+\bibitem{stt} J.~Yu, M.~Yan, A.~Khyzha, A.~Morrison, J.~Torrellas, and C.~W.~Fletcher,
+  ``Speculative Taint Tracking (STT): A Comprehensive Protection for Speculatively Accessed
+  Data,'' in \emph{52nd Annual IEEE/ACM International Symposium on Microarchitecture
+  (MICRO)}, Oct.\ 2019, pp.~954--968, doi: \mbox{10.1145/3352460.3358274}.
+\end{thebibliography}
+
+\end{document}

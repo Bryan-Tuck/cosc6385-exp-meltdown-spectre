@@ -1,0 +1,19 @@
+student@xenial-vm:~$ uname -r
+4.4.0-103-generic
+student@xenial-vm:~$ gcc -std=gnu99 -O0 probe_order_check.c -o probe_order_check
+student@xenial-vm:~$ for k in 1 2 3; do taskset 0x1 ./probe_order_check; done
+false hits per pass over 256 flushed slots (threshold 80 cycles, 10000 passes)
+slot spacing  512 bytes, order (167i+13) mod 256 :  112.14
+slot spacing  512 bytes, shuffled order          :    0.08
+slot spacing 4096 bytes, increasing order        :  177.87
+slot spacing 4096 bytes, shuffled order          :    0.07
+false hits per pass over 256 flushed slots (threshold 80 cycles, 10000 passes)
+slot spacing  512 bytes, order (167i+13) mod 256 :  113.15
+slot spacing  512 bytes, shuffled order          :    0.00
+slot spacing 4096 bytes, increasing order        :  184.24
+slot spacing 4096 bytes, shuffled order          :    0.00
+false hits per pass over 256 flushed slots (threshold 80 cycles, 10000 passes)
+slot spacing  512 bytes, order (167i+13) mod 256 :  114.26
+slot spacing  512 bytes, shuffled order          :    0.00
+slot spacing 4096 bytes, increasing order        :  186.88
+slot spacing 4096 bytes, shuffled order          :    0.00
